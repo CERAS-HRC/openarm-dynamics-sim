@@ -11,11 +11,14 @@
         return new THREE.Matrix4().set(p[3], p[4], p[5], p[0], p[6], p[7], p[8], p[1],
             p[9], p[10], p[11], p[2], 0, 0, 0, 1);
     }
-    window.armTrialReplay = {load: async function (data) {
+    window.armTrialReplay = {
+        // Static exports preload baked geometry under a key so load() skips the server fetch.
+        preload: function (key, model) { models.set(key, Promise.resolve(model)); },
+        load: async function (data, hostId) {
         const ticket = ++generation;
         dispose();
         dispose = () => {};
-        const host = document.getElementById('trial-player');
+        const host = document.getElementById(hostId || 'trial-player');
         if (!host) return '';
         host.replaceChildren();
         if (!data) return '';
@@ -61,6 +64,9 @@
             const slider = element('input');
             slider.type = 'range'; slider.min = 0; slider.max = data.time.length - 1; slider.step = 1;
             slider.setAttribute('aria-label', 'Recorded trial timeline');
+            // Overlaid force-vs-time lines, their cursor driven by show() so they track the timeline.
+            const chart = window.Plotly ? element('div', undefined, 'replay-trace') : null;
+            let chartReady = false;
             const description = (data.full_history ? 'Full history available. ' : 'Compact preview; intermediate samples were not saved. ') +
                 'Playback shows ' + data.time.length + ' sampled poses; loads match each displayed pose. ' +
                 (data.peak_exact ? 'Selected peak is retained exactly. ' : 'Selected preview peak may underestimate the exact trial extreme. ') +
@@ -69,7 +75,7 @@
             const note = element('p', description, 'note');
             if (!data.accepted) panel.append(element('p', 'Rejected trial · ' + (data.reason || 'Not included in accepted results'), 'replay-warning'));
             layout.append(viewport, readout);
-            panel.append(toolbar, peakNote, layout, clock, slider, note);
+            panel.append(toolbar, peakNote, layout, clock, slider, ...(chart ? [chart] : []), note);
             host.append(panel);
 
             const scene = new THREE.Scene();
@@ -149,6 +155,7 @@
                 slider.setAttribute('aria-valuetext', data.time[index].toFixed(4) + ' seconds');
                 clock.textContent = 'Recorded time ' + data.time[index].toFixed(4) + ' / ' + data.time.at(-1).toFixed(4) + ' s' +
                     (index === data.peak_index ? ' · selected peak' : '');
+                if (chartReady) window.Plotly.relayout(chart, {'shapes[1].x0': data.time[index], 'shapes[1].x1': data.time[index]});
                 render();
             }
             function pause() {
@@ -174,10 +181,42 @@
             restart.onclick = () => { pause(); show(0); playhead=data.time[0]; start(); };
             peak.onclick = () => { pause(); show(data.peak_index); playhead=data.time[data.peak_index]; };
             slider.oninput = () => { pause(); const index=Number(slider.value); show(index); playhead=data.time[index]; };
+            if (chart) {
+                const mate = data.selected_mate;
+                const series = component => data.loads.map(frameLoads => frameLoads[mate][component]);
+                const magnitude = data.loads.map(frameLoads => Math.hypot(...frameLoads[mate].slice(0, 3)));
+                const traces = [['Fx', '#ff6868', series(0)], ['Fy', '#65d98b', series(1)], ['Fz', '#70aaff', series(2)],
+                                ['|F|', '#ffcf70', magnitude]].map(([name, color, y]) => ({
+                    x: data.time, y, name, mode: 'lines', line: {color, width: 2, dash: name === '|F|' ? 'dot' : 'solid'},
+                    hovertemplate: name + ' %{y:.4g} N<br>%{x:.4f} s<extra></extra>'}));
+                const cursor = (x, color, width, dash) => ({type: 'line', x0: x, x1: x, y0: 0, y1: 1, yref: 'paper', line: {color, width, dash}});
+                window.Plotly.newPlot(chart, traces, {
+                    paper_bgcolor: '#101b29', plot_bgcolor: '#101b29', font: {color: '#cbd8e5', family: 'Arial', size: 11},
+                    margin: {l: 55, r: 14, t: 28, b: 38}, height: 210,
+                    legend: {orientation: 'h', y: 1.22, x: 0, font: {size: 10}},
+                    title: {text: 'Forces over time · ' + data.mates[mate], font: {size: 13}},
+                    xaxis: {title: 'Time (s)', gridcolor: '#26394a'},
+                    yaxis: {title: 'Force (N)', gridcolor: '#26394a', zeroline: true, zerolinecolor: '#e5edf5'},
+                    shapes: [cursor(data.time[data.peak_index], '#8aa0b4', 1, 'dash'), cursor(data.time[0], '#ffffff', 2, 'solid')]
+                }, {displayModeBar: false, responsive: true}).then(() => {
+                    chartReady = true;
+                    const at = Math.max(frame, 0);
+                    window.Plotly.relayout(chart, {'shapes[1].x0': data.time[at], 'shapes[1].x1': data.time[at]});
+                    // Clicking the chart scrubs the whole replay to that instant.
+                    chart.on('plotly_click', event => {
+                        const x = event.points && event.points[0] && event.points[0].x;
+                        if (x == null) return;
+                        let best = 0, delta = Infinity;
+                        data.time.forEach((time, i) => { const d = Math.abs(time - x); if (d < delta) { delta = d; best = i; } });
+                        pause(); show(best); playhead = data.time[best];
+                    });
+                });
+            }
             const visibility = () => { if (document.hidden) pause(); };
             document.addEventListener('visibilitychange', visibility);
             dispose = () => {
                 pause(); resize.disconnect(); controls.dispose();
+                if (chart && window.Plotly) window.Plotly.purge(chart);
                 document.removeEventListener('visibilitychange', visibility);
                 geometrySet.forEach(g => g.dispose()); material.dispose(); highlight.dispose();
                 grid.geometry.dispose(); grid.material.dispose(); axes.geometry.dispose(); axes.material.dispose();

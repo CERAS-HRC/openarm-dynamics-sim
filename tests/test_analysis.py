@@ -107,11 +107,11 @@ def test_restrained_export_and_dashboard(tmp_path):
     assert len(sliders)==12 and all(c.value==.995 for c in sliders)
     assert all(c.reverse==(c.id['side']=='minimum') for c in sliders)
     reset = next(v['callback'].__wrapped__ for k,v in app.callback_map.items() if 'tail-slider' in k)
-    assert reset(1,[c.id for c in sliders]) == [.995]*12
-    assert reset(2,[c.id for c in sliders]) == [.995]*12
+    assert reset(1,None,[c.id for c in sliders]) == [.995]*12   # Viewer reset button
+    assert reset(None,1,[c.id for c in sliders]) == [.995]*12   # FEA tab reset button
     from dash.exceptions import PreventUpdate
     with pytest.raises(PreventUpdate):
-        reset(0,[c.id for c in sliders])
+        reset(0,None,[c.id for c in sliders])
     stores = [c.data for c in components(preview_table) if isinstance(getattr(c,'id',None),dict)
               and c.id['type']=='tail-data']
     tail_key = next(k for k in app.callback_map if 'tail-readout' in k)

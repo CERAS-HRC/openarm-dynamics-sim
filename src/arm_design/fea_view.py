@@ -10,7 +10,7 @@ AXIS_COLORS = ['#ff6868', '#65d98b', '#70aaff']
 
 
 @lru_cache(maxsize=24)
-def part_meshes(model_path, modified_ns, part, members):
+def part_meshes(model_path, modified_ns, part, members, root_id=None):
     """MuJoCo's saved mesh vertices include its centering transform via geom_xmat.
 
     Transform the compiled visual geometry into the part root frame. Fixed merged
@@ -19,7 +19,10 @@ def part_meshes(model_path, modified_ns, part, members):
     model = mujoco.MjModel.from_binary_path(model_path)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
+    # Some root bodies (the unnamed base) carry a synthetic part name; fall back to its id.
     root = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, part)
+    if root < 0 and root_id is not None:
+        root = int(root_id)
     if root < 0:
         raise ValueError(f'{part} is absent from the saved model')
     rotation = data.xmat[root].reshape(3, 3)
@@ -82,7 +85,7 @@ def mesh_figure(meta, sample, part, run_path=None):
     model = Path(run_path)/'model.mjb' if run_path else None
     if model and model.exists() and body:
         try:
-            meshes = part_meshes(str(model), model.stat().st_mtime_ns, part, tuple(body.get('visual_bodies', body['bodies'])))
+            meshes = part_meshes(str(model), model.stat().st_mtime_ns, part, tuple(body.get('visual_bodies', body['bodies'])), body.get('body_id'))
         except (ValueError, OSError) as exc:
             message = f'Mesh unavailable: {exc}'
     if not meshes:

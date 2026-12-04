@@ -4,7 +4,9 @@ import json
 import numpy as np
 import pytest
 
-from arm_design.analysis import RunStore, distribution, metrics
+from arm_design import dashboard
+from arm_design.analysis import (RunStore, distribution, metrics, load_aggregate, save_aggregate,
+                                 fold_aggregate, empty_aggregate, aggregate_file)
 from arm_design.config import load_config
 from arm_design.fea import FEARecording
 from arm_design.model import build_arm
@@ -126,3 +128,70 @@ def test_generate_selected_recording_preserves_original_data(tmp_path, scenario)
         regenerate(store.path, 0)
     assert recording_status(store.path, 0)['status'] == 'error'
     assert trace_path(store.path, 0).parent.name == '0'
+
+
+def _manual_fold(path, ids):
+    a = empty_aggregate()
+    for i in ids:
+        with np.load(path/'trials'/str(i)/'distribution.npz') as v:
+            fold_aggregate(a, {k: v[k] for k in ('counts', 'total', 'squares', 'minimum', 'maximum', 'count')})
+    return a
+
+
+def _make_run(tmp_path):
+    arm = build_arm(load_config())
+    store = RunStore(tmp_path/'run', arm, 'campaign', {})
+    for i, (scale, accepted) in enumerate([(1, True), (2, True), (100, False), (.5, True)]):
+        store.add(i, synthetic_result(len(store.meta['interfaces']), scale, accepted), 'random')
+    return store
+
+
+def test_run_level_aggregate_cache_matches_incremental_fold(tmp_path):
+    store = _make_run(tmp_path)
+    # Not written while the run is still open.
+    assert not aggregate_file(store.path, 'random', 'accepted').exists()
+    store.finish('complete', export=tmp_path/'export')
+    trials_n, counted = store.state['trials'], store.state['counted']
+    acc = load_aggregate(store.path, 'random', 'accepted', trials_n, counted)
+    allf = load_aggregate(store.path, 'random', 'all', trials_n, counted)
+    assert acc is not None and allf is not None
+    # 'all' includes the rejected trial; 'accepted' does not.
+    expect_acc, expect_all = _manual_fold(store.path, [0, 1, 3]), _manual_fold(store.path, [0, 1, 2, 3])
+    for field in ('counts', 'total', 'squares', 'minimum', 'maximum'):
+        np.testing.assert_array_equal(acc[field], expect_acc[field])
+        np.testing.assert_array_equal(allf[field], expect_all[field])
+    assert acc['count'] == expect_acc['count'] and allf['count'] == expect_all['count']
+    # Dashboard serves the cached fold and produces the same stats as a live fold.
+    stats, _ = dashboard.aggregate(str(store.path), 'random', 'accepted')
+    for field in ('counts', 'total', 'squares', 'minimum', 'maximum'):
+        np.testing.assert_array_equal(stats[field], expect_acc[field])
+
+
+def test_aggregate_cache_self_invalidates(tmp_path):
+    store = _make_run(tmp_path)
+    store.finish('complete', export=tmp_path/'export')
+    trials_n, counted = store.state['trials'], store.state['counted']
+    # A grown run (changed stamp) must not read the stale cache.
+    assert load_aggregate(store.path, 'random', 'accepted', trials_n+1, counted) is None
+    # A changed bin layout must not be reused.
+    p = aggregate_file(store.path, 'random', 'accepted')
+    with np.load(p) as f:
+        data = {k: f[k] for k in f.files}
+    data['edges'] = data['edges'][:-1]
+    with open(p, 'wb') as fh:
+        np.savez_compressed(fh, **data)
+    assert load_aggregate(store.path, 'random', 'accepted', trials_n, counted) is None
+
+
+def test_running_run_ignores_on_disk_cache(tmp_path):
+    arm = build_arm(load_config())
+    store = RunStore(tmp_path/'run', arm, 'campaign', {})
+    for i, (scale, accepted) in enumerate([(1, True), (2, True)]):
+        store.add(i, synthetic_result(len(store.meta['interfaces']), scale, accepted), 'random')
+    # Plant a stale cache (only trial 0) while the run is still 'running'.
+    stale = _manual_fold(store.path, [0])
+    save_aggregate(store.path, 'random', 'accepted', stale, store.state['trials'], store.state['counted'])
+    stats, _ = dashboard.aggregate(str(store.path), 'random', 'accepted')
+    full = _manual_fold(store.path, [0, 1])
+    np.testing.assert_array_equal(stats['counts'], full['counts'])
+    assert not np.array_equal(stats['counts'], stale['counts'])

@@ -34,6 +34,54 @@ def metrics(loads):
                            np.linalg.norm(loads[..., 3:], axis=-1)[..., None]), axis=-1)
 
 
+def empty_aggregate():
+    return dict(count=0, counts=None, total=None, squares=None, minimum=None, maximum=None)
+
+
+def fold_aggregate(a, v):
+    # Same running fold the dashboard performs over per-trial distribution.npz files.
+    for field in ('counts', 'total', 'squares'):
+        a[field] = v[field].copy() if a[field] is None else a[field]+v[field]
+    a['minimum'] = v['minimum'].copy() if a['minimum'] is None else np.minimum(a['minimum'], v['minimum'])
+    a['maximum'] = v['maximum'].copy() if a['maximum'] is None else np.maximum(a['maximum'], v['maximum'])
+    a['count'] += int(v['count'])
+
+
+def aggregate_file(path, stage, accepted):
+    return Path(path)/f'aggregate-{stage}-{accepted}.npz'
+
+
+def save_aggregate(path, stage, accepted, a, trials_count, counted):
+    """Persist one run-level fold so the viewer reads it instead of every trial's npz."""
+    if a['counts'] is None:
+        return
+    arrays = dict(edges=edges(), trials=np.int64(trials_count), counted=np.int64(counted),
+                  count=np.int64(a['count']), counts=a['counts'], total=a['total'],
+                  squares=a['squares'], minimum=a['minimum'], maximum=a['maximum'])
+    target = aggregate_file(path, stage, accepted)
+    tmp = target.with_suffix('.npz.tmp')
+    with open(tmp, 'wb') as f:
+        np.savez_compressed(f, **arrays)
+    tmp.replace(target)
+
+
+def load_aggregate(path, stage, accepted, trials_count, counted):
+    """Validated cached fold, or None to fall back to the per-trial loop. Self-invalidates
+    if the bin layout changed or the run grew since the cache was written."""
+    p = aggregate_file(path, stage, accepted)
+    if not p.exists():
+        return None
+    try:
+        with np.load(p) as f:
+            if (not np.array_equal(f['edges'], edges()) or int(f['trials']) != int(trials_count)
+                    or int(f['counted']) != int(counted)):
+                return None
+            return dict(count=int(f['count']), counts=f['counts'], total=f['total'],
+                        squares=f['squares'], minimum=f['minimum'], maximum=f['maximum'])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def distribution(rows, full_history=False):
     if not rows:
         return None
@@ -130,6 +178,7 @@ class RunStore:
         self.maximum = None
         self.peaks = Peaks((len(self.meta['interfaces']), 8))
         self.retained = {}
+        self.aggregates = {}  # (stage, 'all'|'accepted') -> running fold for the viewer cache
         with sqlite3.connect(self.path/'trials.sqlite') as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('CREATE TABLE trials (id INTEGER PRIMARY KEY, stage TEXT, counted INTEGER, info TEXT)')
@@ -157,6 +206,9 @@ class RunStore:
                     take = np.unique(np.linspace(0, len(trace['time'])-1, min(120, len(trace['time']))).astype(int))
                     trace = {k: v[take].astype(np.float32 if k in ('loads', 'torque', 'cap') else np.float64) for k, v in trace.items()}
                 np.savez_compressed(folder/'trace.npz', **trace)
+            # Every trial with a distribution feeds 'all'; counted ones also feed 'accepted'.
+            for filt in ('all',) + (('accepted',) if result['counted'] else ()):
+                fold_aggregate(self.aggregates.setdefault((stage, filt), empty_aggregate()), stats)
         if self.compact:
             self._retain_extrema(trial_id, result)
         elif result.get('extrema'):
@@ -209,7 +261,12 @@ class RunStore:
 
     def finish(self, status='complete', export=None, error=None):
         self.state.update(status=status, export=str(export) if export else None, error=error)
-        self.publish()
+        self.publish()  # publish first so the cache stamp matches run.json's final counts
+        for (stage, filt), a in self.aggregates.items():
+            try:
+                save_aggregate(self.path, stage, filt, a, self.state['trials'], self.state['counted'])
+            except OSError:
+                pass
 
 
 _trial_rows = {}

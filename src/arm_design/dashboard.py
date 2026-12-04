@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import RLock
+from urllib.parse import quote
 
 import numpy as np
 import plotly.graph_objects as go
@@ -15,7 +16,7 @@ from dash.exceptions import PreventUpdate
 from dash import Dash, Input, Output, State, MATCH, ALL, ctx, dcc, html, dash_table, no_update
 from flask import request, jsonify, abort
 
-from .analysis import trials, edges, metrics
+from .analysis import trials, edges, metrics, load_aggregate, save_aggregate
 from .config import ROOT
 from .fea import METRICS
 from .fea_view import mesh_figure
@@ -25,6 +26,7 @@ from .trial_recording import trace_path, recording_status, start_recording
 from .dashboard_jobs import prepare, save_request, job_state, request_stop
 from .payload import default_payload_offset
 from . import dashboard_queue
+from . import fea_inputs
 
 COLORS = ['#25c9a3', '#ffb45b', '#65a9ff', '#ed81c5', '#b2a0ff', '#ef7176', '#9dc66b', '#79d5e8']
 TAIL_DEFAULT = .995
@@ -174,8 +176,18 @@ def aggregate(path, stage, accepted):
         return dict(stats), rows
 
 
+TERMINAL_STATUS = {'complete', 'cancelled', 'failed'}
+
+
 def _aggregate(path, stage, accepted):
     rows = trials(path, stage, accepted)
+    info = run_info(path)
+    finished = info.get('status') in TERMINAL_STATUS
+    if finished:
+        # One small file instead of opening every trial's distribution.npz.
+        cached = load_aggregate(path, stage, accepted, info.get('trials', 0), info.get('counted', 0))
+        if cached is not None:
+            return cached, rows
     key = (str(path), stage, accepted)
     if key not in _aggregates:
         if len(_aggregates) > 32:
@@ -195,6 +207,12 @@ def _aggregate(path, stage, accepted):
         a['minimum'] = v['minimum'].copy() if a['minimum'] is None else np.minimum(a['minimum'], v['minimum'])
         a['maximum'] = v['maximum'].copy() if a['maximum'] is None else np.maximum(a['maximum'], v['maximum'])
         a['count'] += int(v['count'])
+    if finished and a['counts'] is not None:
+        # Backfill the cache for runs that predate RunStore writing it.
+        try:
+            save_aggregate(path, stage, accepted, a, info.get('trials', 0), info.get('counted', 0))
+        except OSError:
+            pass
     return a, rows
 
 
@@ -239,8 +257,16 @@ def tail_readout(q, data):
 
 def fea_limits(path, part, stage, accepted, weighting="time"):
     stats, rows = aggregate(path, stage, accepted)
-    mates = connection_rows(run_info(path).get('interfaces', []), part)
-    if not stats['count'] or not mates:
+    if not stats['count']:
+        return html.P('No recorded loads for this selection.', className='note'), [], {}
+    return fea_table(run_info(path).get('interfaces', []), stats, rows, part, path, weighting)
+
+
+def fea_table(interfaces, stats, rows, part, path, weighting="time", scope='', reset_id='reset-tail-percentiles'):
+    """Shared percentile table. Viewer passes per-run aggregate; the FEA tab passes combined stats
+    with scope='fea' so the pattern-matching slider ids never collide across panels."""
+    mates = connection_rows(interfaces, part)
+    if not mates:
         return html.P('No recorded loads for this selection.', className='note'), [], {}
     # Support assumption: the first mate is fixed; every other mounting point is loaded.
     support = mates[0][1]['label'].split(' <- ')[-1]
@@ -260,7 +286,8 @@ def fea_limits(path, part, stage, accepted, weighting="time"):
                     scope='Test coverage, not real-world occurrence frequency.',
                     path=str(path),part=part,interface=i,metric=metric,side=side,value=float(value))
                 data = dict(preview, counts=counts.tolist(), minimum=float(low), maximum=float(high))
-                ident = dict(metric=metric if not n else f'{metric}|{i}', side=side)
+                tag = metric if not scope else f'{metric}|{scope}'
+                ident = dict(metric=tag if not n else f'{tag}|{i}', side=side)
                 values.append(html.Div([
                     dcc.Store(id=dict(type='tail-data',**ident),data=data),
                     html.Div(tail_readout(TAIL_DEFAULT,data),id=dict(type='tail-readout',**ident),className='tail-readout'),
@@ -285,7 +312,7 @@ def fea_limits(path, part, stage, accepted, weighting="time"):
                 options.append(dict(label=f'{metric.replace("_", " ")} · {"minimum" if side=="minimum" else "maximum"} {value:+.5g}',value=key))
                 candidates[key] = dict(trial=row['id'], interface=i, metric=j, side=side, target=value)
         sections += [html.Div([html.P(role,className='fea-mate'),
-            *([html.Button('Reset all to 99.5%',id='reset-tail-percentiles',n_clicks=0,type='button')] if not n else [])],className='fea-table-toolbar'),
+            *([html.Button('Reset all to 99.5%',id=reset_id,n_clicks=0,type='button')] if not n else [])],className='fea-table-toolbar'),
             html.Table([html.Colgroup([html.Col(style={'width':w}) for w in ['9%','12%','33.5%','33.5%','12%']]),
                 html.Thead(html.Tr([html.Th(x) for x in ['Component','Observed min','← Negative tail','Positive / zero tail →','Observed max']])),html.Tbody(cells)])]
     note = (f'Assumed support: {support}. Limits at the loaded connection; each minimum/maximum is a separate case. '
@@ -313,11 +340,15 @@ def link_summary(path, part, stage, accepted, weighting="time"):
 
 
 def signed_figures(path, part, stage, accepted):
-    plots = [blank(f'{part} · signed forces (N)'), blank(f'{part} · signed moments (Nm)')]
     stats, _ = aggregate(path, stage, accepted)
+    return signed_from(run_info(path).get('interfaces', []), stats, part)
+
+
+def signed_from(interfaces, stats, part):
+    plots = [blank(f'{part} · signed forces (N)'), blank(f'{part} · signed moments (Nm)')]
     if not stats['count'] or stats.get('minimum') is None:
         return plots
-    mates = connection_rows(run_info(path).get('interfaces', []), part)
+    mates = connection_rows(interfaces, part)
     for offset, f in zip((0, 3), plots):
         labels = [f"{ref['label']} · {METRICS[j].split('_')[0]}" for _,ref in mates for j in range(offset, offset+3)]
         for field, name, color in [('minimum','Observed minimum',COLORS[1]), ('maximum','Observed maximum',COLORS[0])]:
@@ -508,6 +539,44 @@ def run_controls(models):
     ],className='run-setup')
 
 
+def fea_instruction_view(queue, part):
+    meta = fea_inputs.metadata(queue)
+    fixed, applied = fea_inputs.instructions_compact(meta, part)
+    if not fixed:
+        return html.P('No FEA interfaces for this part.', className='note')
+    rows = [html.Tr([html.Td('FIX', className='fea-do-fix'), html.Td(fixed),
+                     html.Td('support · at the part origin; FEA solves its reaction')])]
+    for mate, note in applied:
+        rows.append(html.Tr([html.Td('APPLY', className='fea-do-apply'), html.Td(mate),
+                             html.Td(note or "this case's force & moment at its point")]))
+    note = ("Apply all rows of one case together (same instant). Loads act ON this part in its local XYZ frame. "
+            "Observed min/max below are the worst across every test, including the static bounds cases.")
+    return html.Div([html.H3('How to apply this part in FEA'),
+        html.Table([html.Thead(html.Tr([html.Th(x) for x in ('Do', 'Point', 'How')])), html.Tbody(rows)], className='queue-table'),
+        html.P(note, className='note')], className='link-summary fea-instructions')
+
+
+def fea_cases_view(queue, part):
+    cases = fea_inputs.cases(queue, part)
+    if not cases:
+        return html.P('No governing load cases recorded for this part.', className='note')
+    sections = [html.P(f'{len(cases)} balanced cases · forces N, moments Nm, points m, in the part-local frame.', className='note')]
+    for c in cases:
+        head = [html.Th(h) for h in ('Role', 'From', 'Point (x,y,z)', 'Force (Fx,Fy,Fz)', 'Moment (Mx,My,Mz)')]
+        body = []
+        for r in c['rows']:
+            point = ', '.join(f"{float(r[f'point_{a}_m']):.4g}" for a in 'xyz')
+            force = ', '.join(f"{float(r[m]):+.4g}" for m in METRICS[:3])
+            moment = ', '.join(f"{float(r[m]):+.4g}" for m in METRICS[3:6])
+            body.append(html.Tr([html.Td('FIX' if r['role'].startswith('fixed') else 'APPLY'), html.Td(r['from']),
+                                 html.Td(point), html.Td(force), html.Td(moment)]))
+        sections.append(html.Details([
+            html.Summary(f"Case {c['sample']} · {c['selected_for']}"),
+            html.P(f"{c['phase']} · balance residual {c['residual_n']:.1e} N / {c['residual_nm']:.1e} Nm", className='note'),
+            html.Table([html.Thead(html.Tr(head)), html.Tbody(body)], className='queue-table')], className='fea-case'))
+    return html.Div(sections)
+
+
 def create_app(root):
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -530,10 +599,11 @@ def create_app(root):
     app.layout = html.Div([
         html.Header([html.Div('OPENARM / ENGINEERING', className='eyebrow'), html.H1('Load Lab'),
                      html.P('Explore motion. Inspect restraint. Trace every load back to a trial.')]),
-        dcc.Tabs(id='workspace-tab',value='viewer',className='workspace-tabs',children=[
+        dcc.Tabs(id='workspace-tab',value='fea-inputs',className='workspace-tabs',children=[
             dcc.Tab(label='Runner',value='runner',className='workspace-tab',selected_className='workspace-tab-selected'),
             dcc.Tab(label='Test queue',value='queue',className='workspace-tab',selected_className='workspace-tab-selected'),
             dcc.Tab(label='Viewer',value='viewer',className='workspace-tab',selected_className='workspace-tab-selected'),
+            dcc.Tab(label='FEA Inputs',value='fea-inputs',className='workspace-tab',selected_className='workspace-tab-selected'),
         ]),
         dcc.Store(id='runner-run'),dcc.Store(id='runner-observed'),dcc.Store(id='runner-settings-key'),
         dcc.Interval(id='refresh', interval=1500), dcc.Store(id='bin-filter'), dcc.Store(id='chart-version'), dcc.Store(id='table-version'), dcc.Store(id='histogram-focus'),
@@ -615,7 +685,50 @@ def create_app(root):
                 dcc.Graph(id='trace', figure=blank('Loading…'), responsive='auto', style={'height':'260px', 'minHeight':0}, config={'responsive':True}),
                 html.Details([html.Summary('Model and experiment assumptions'), html.Pre(id='assumptions')]),
             ])
-        ],id='viewer-panel',className='workspace'),
+        ],id='viewer-panel',className='workspace',style={'display':'none'}),
+        html.Div([
+            html.Aside([
+                html.Label('TEST QUEUE'), dcc.Dropdown(id='fea-queue-select', placeholder='Select a finished test queue'),
+                html.Label('SELECT A PART'), dcc.RadioItems(id='fea-part', className='link-picker'),
+            ]),
+            html.Main([
+                html.H2(id='fea-title'),
+                html.P('Every test in this queue at once: where to fix each part and what to apply, the '
+                       'percentile distribution of each load (worst value includes the static bounds cases), '
+                       'the balanced cases to solve, and a replay of the worst trials. Read only.', className='note'),
+                html.Div([html.Div([html.Div(id='fea-instructions'), html.Div(id='fea-table')]),
+                    html.Div(dcc.Graph(id='fea-pose', figure=blank('Selected part mesh'), responsive=True,
+                        style={'height':'100%'}, config={'responsive':True}), className='fea-view')], className='fea-overview'),
+                html.P("Signed component envelopes · observed worst across all tests (static bounds included), in this "
+                       "part's local XYZ frame. Left of zero is negative, right is positive. Independent extrema are not one case.", className='note'),
+                html.Div([dcc.Graph(id='fea-signed-force', figure=blank('Signed forces'), style={'height':'260px'}, config={'responsive':True}),
+                          dcc.Graph(id='fea-signed-moment', figure=blank('Signed moments'), style={'height':'260px'}, config={'responsive':True})], className='grid'),
+                html.H3('Balanced load cases to solve'),
+                html.P('Apply every row of one case together (same instant); each balances to ≈0. Solve one case at a time.', className='note'),
+                html.Div([html.A(html.Button('Download this part · CSV'), id='fea-download-part', download='', href='', target='_blank'),
+                          html.A(html.Button('Download all parts · CSV'), id='fea-download-all', download='', href='', target='_blank')], className='runner-actions'),
+                html.Div(id='fea-cases', className='link-summary'),
+                html.H3('Extremes & replay'),
+                html.P('Every connection’s signed min/max across all tests, biggest magnitude first. Click a column to '
+                       're-sort (e.g. Value twice for the most negative), select a row, and play the trial that produced '
+                       'it — it jumps to the peak frame. Static bounds extremes have no trajectory.', className='note'),
+                dash_table.DataTable(id='fea-extremes',
+                    columns=[{'name':'Connection','id':'connection'},{'name':'Component','id':'component'},
+                             {'name':'Min/Max','id':'extreme'},{'name':'Value','id':'value','type':'numeric'},
+                             {'name':'|Value|','id':'absvalue','type':'numeric'},
+                             {'name':'Set by','id':'test'},{'name':'Replay','id':'play'}],
+                    sort_action='native', filter_action='native', row_selectable='single', selected_rows=[], page_size=12,
+                    sort_by=[{'column_id':'absvalue','direction':'desc'}],
+                    style_table={'overflowX':'auto'}, style_header={'backgroundColor':'#1c3045','color':'#dde8f3'},
+                    style_cell={'backgroundColor':'#101b29','color':'#cbd8e5','border':'1px solid #26394a','textAlign':'left','maxWidth':'320px','whiteSpace':'normal'},
+                    style_data_conditional=[{'if':{'filter_query':'{play} = static','column_id':'play'},'color':'#8aa0b4'}]),
+                html.Button('Play selected trial', id='fea-replay-load', className='primary', disabled=True),
+                dcc.Store(id='fea-replay-data'),
+                dcc.Loading(html.Div(id='fea-replay-message', className='note'), type='dot'),
+                html.Div(id='fea-trial-player'), html.Div(id='fea-replay-ready', style={'display':'none'}),
+            ]),
+        ],id='fea-inputs-panel',className='workspace'),
+        dcc.Store(id='fea-version'),
         dashboard_queue.layout(models),
     ])
 
@@ -651,8 +764,94 @@ def create_app(root):
     app.clientside_callback("""function(tab) {
         document.documentElement.classList.toggle('runner-active', tab !== 'viewer');
         window.setTimeout(function() { window.dispatchEvent(new Event('resize')); }, 80);
-        return ['runner', 'viewer', 'queue'].map(name => tab === name ? {} : {display:'none'});
-    }""",Output('runner-panel','style'),Output('viewer-panel','style'),Output('queue-panel','style'),Input('workspace-tab','value'))
+        return ['runner', 'viewer', 'queue', 'fea-inputs'].map(name => tab === name ? {} : {display:'none'});
+    }""",Output('runner-panel','style'),Output('viewer-panel','style'),Output('queue-panel','style'),Output('fea-inputs-panel','style'),Input('workspace-tab','value'))
+
+    @app.server.get('/fea-inputs.csv')
+    def fea_inputs_csv():
+        from flask import Response
+        try:
+            queue = safe(request.args.get('queue', ''))
+            if not (queue/'queue.json').exists():
+                abort(404)
+            part = request.args.get('part', 'all')
+            text = fea_inputs.consolidated_csv_text(queue) if part == 'all' else fea_inputs.part_csv_text(queue, part)
+            name = f'{queue.name}-{"all-parts" if part == "all" else part}-fea-cases.csv'
+            return Response(text, mimetype='text/csv', headers={'Content-Disposition': f'attachment; filename="{name}"'})
+        except (ValueError, OSError):
+            abort(404)
+
+    @app.callback(Output('fea-queue-select','options'),Output('fea-queue-select','value'),
+                  Input('refresh','n_intervals'),Input('workspace-tab','value'),State('fea-queue-select','value'))
+    def fea_queue_options(_, tab, current):
+        if tab != 'fea-inputs':
+            raise PreventUpdate
+        found = [p for p in dashboard_queue.queues(root) if (p/'summary.json').exists()]
+        options = [dict(label=f'{p.name[6:21]} · {len(fea_inputs.queue_parts(p))} parts', value=str(p)) for p in found]
+        values = [o['value'] for o in options]
+        return options, current if current in values else (values[0] if values else None)
+
+    @app.callback(Output('fea-part','options'),Output('fea-part','value'),
+                  Input('fea-queue-select','value'),State('fea-part','value'))
+    def fea_part_options(queue, current):
+        parts = fea_inputs.queue_parts(queue) if queue else []
+        return [dict(label=p, value=p) for p in parts], current if current in parts else (parts[0] if parts else None)
+
+    @app.callback(Output('fea-title','children'),Output('fea-instructions','children'),Output('fea-table','children'),
+                  Output('fea-pose','figure'),Output('fea-signed-force','figure'),Output('fea-signed-moment','figure'),
+                  Output('fea-cases','children'),
+                  Output('fea-download-part','href'),Output('fea-download-part','download'),
+                  Output('fea-download-all','href'),Output('fea-download-all','download'),
+                  Output('fea-extremes','data'),Output('fea-extremes','selected_rows'),Output('fea-version','data'),
+                  Input('fea-queue-select','value'),Input('fea-part','value'),State('fea-version','data'))
+    def fea_render(queue, part, previous):
+        version = [queue, part]
+        if version == previous:
+            raise PreventUpdate
+        if not queue or not part:
+            return ('FEA inputs', '', '', blank('Select a part'), blank('Signed forces'), blank('Signed moments'),
+                    '', '', '', '', '', [], [], version)
+        meta = fea_inputs.metadata(queue)
+        interfaces = meta.get('interfaces', [])
+        combined, _, _ = fea_inputs.combined_stats(queue, warm=lambda run, stage, acc: aggregate(str(run), stage, acc))
+        stats = fea_inputs.envelope_stats(queue, part, combined, interfaces)
+        table = fea_table(interfaces, stats, [], part, queue, 'time', scope='fea', reset_id='fea-reset-tail-percentiles')[0]
+        signed_force, signed_moment = signed_from(interfaces, stats, part)
+        model = fea_inputs.model_source(queue)
+        pose = (pose_figure(read_json(safe(model)/'metadata.json', {'interfaces':[]}), None, part=part, run_path=safe(model))
+                if model else blank('No model.mjb for this queue'))
+        extremes = fea_inputs.extreme_rows(queue, part)
+        part_href = f'/fea-inputs.csv?queue={quote(str(queue))}&part={quote(part)}'
+        all_href = f'/fea-inputs.csv?queue={quote(str(queue))}&part=all'
+        return (f'{part} · FEA inputs', fea_instruction_view(queue, part), table, pose, signed_force, signed_moment,
+                fea_cases_view(queue, part),
+                part_href, f'{part}-fea-cases.csv', all_href, f'{Path(queue).name}-all-parts-fea-cases.csv',
+                extremes, [], version)
+
+    @app.callback(Output('fea-replay-load','disabled'),
+                  Input('fea-extremes','derived_virtual_selected_rows'), State('fea-extremes','derived_virtual_data'))
+    def fea_replay_enable(selected, rows):
+        return not (selected and rows and selected[0] < len(rows) and rows[selected[0]].get('path'))
+
+    @app.callback(Output('fea-replay-data','data'), Output('fea-replay-message','children'),
+                  Input('fea-replay-load','n_clicks'),
+                  State('fea-extremes','derived_virtual_selected_rows'), State('fea-extremes','derived_virtual_data'),
+                  State('fea-part','value'), prevent_initial_call=True)
+    def fea_replay(clicks, selected, rows, part):
+        if not clicks or not selected or not rows or selected[0] >= len(rows) or not part:
+            raise PreventUpdate
+        r = rows[selected[0]]
+        if not r.get('path'):
+            return no_update, 'That extreme is from a static bounds case — no trajectory to replay.'
+        try:
+            payload = playback(str(safe(r['path'])), int(r['trial']), part, int(r['interface']), r['metric'], r['extreme'])
+        except (ValueError, OSError) as exc:
+            return no_update, f'Cannot replay: {exc}'
+        return payload, f"Trial {r['trial']} · {r['connection']} {r['component']} {r['extreme']} {r['value']:+.5g} · {r['test']}"
+
+    app.clientside_callback(
+        "function(data){ return data ? window.armTrialReplay.load(data, 'fea-trial-player') : ''; }",
+        Output('fea-replay-ready','children'), Input('fea-replay-data','data'))
 
     @app.callback(Output('runner-run','data'),Output('runner-status','children'),
                   Output('runner-progress','value'),Output('runner-progress','max'),
@@ -926,10 +1125,10 @@ def create_app(root):
         return tail_readout(float(q if q is not None else TAIL_DEFAULT),data)
 
     @app.callback(Output({'type':'tail-slider','metric':ALL,'side':ALL},'value'),
-                  Input('reset-tail-percentiles','n_clicks'),
+                  Input('reset-tail-percentiles','n_clicks'),Input('fea-reset-tail-percentiles','n_clicks'),
                   State({'type':'tail-slider','metric':ALL,'side':ALL},'id'),prevent_initial_call=True)
-    def reset_tails(clicks, sliders):
-        if not clicks:
+    def reset_tails(clicks, fea_clicks, sliders):
+        if not (clicks or fea_clicks):
             raise PreventUpdate
         return [TAIL_DEFAULT for _ in sliders]
 

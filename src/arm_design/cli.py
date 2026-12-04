@@ -5,7 +5,7 @@ from .config import DEFAULT_CONFIG, ROOT, load_config, validate
 
 def main():
     p=argparse.ArgumentParser(description='MuJoCo joint jogging and timed A/B sweeps')
-    p.add_argument('command',nargs='?',default='view',choices=['view','sweep','export','campaign','bounds','fea-cases','watch','restrained','dashboard','replay'])
+    p.add_argument('command',nargs='?',default='view',choices=['view','sweep','export','campaign','bounds','fea-cases','fea-report','watch','restrained','dashboard','replay'])
     source=p.add_mutually_exclusive_group()
     source.add_argument('--config',type=Path,default=DEFAULT_CONFIG)
     source.add_argument('--urdf',type=Path,help='Import a fixed-base rotary robot; creates <robot>.sim.yaml beside the URDF')
@@ -34,6 +34,7 @@ def main():
     p.add_argument('--live',action='store_true',help='Campaign: open a live plot of peak loads and their Fx..Mz record states every 10 counted sweeps (same as arm-sim watch)')
     p.add_argument('--results',type=Path,help='fea-cases: a campaign fea-* folder or a bounds-* folder. watch: a progress/convergence CSV or a folder to search (default --out)')
     p.add_argument('--part',help='fea-cases: the structural part to set up for FEA, e.g. part_3 (a merged part goes by its root body)')
+    p.add_argument('--queue',type=Path,help='fea-report: a results/queue-* folder to export as a static offline site')
     p.add_argument('--fixed',help='fea-cases: connection to constrain (default: the proximal one, toward the base)')
     p.add_argument('--all-extremes',action='store_true',help='fea-cases: include every Fx..Mz extreme, not just peak force/moment magnitudes')
     p.add_argument('--full-history', action='store_true', help='Retain full traces and all trial extrema (large files); default keeps 120-frame accepted previews and global extrema')
@@ -83,6 +84,18 @@ def main():
                 print(f'Saved {folder/f"fea_setup_{args.part}.csv"}\n')
         except (ValueError,OSError,KeyError) as exc:
             p.error(str(exc))
+        return
+    if args.command=='fea-report':
+        if args.queue is None:
+            p.error('fea-report needs --queue pointing to a results/queue-* folder.')
+        from .fea_report import generate
+        dest = args.out if str(args.out) != str(ROOT/'results') else args.queue/'fea-report'
+        try:
+            out = generate(args.queue, dest)
+        except (ValueError, OSError) as exc:
+            p.error(str(exc))
+        print(f'Static report: {out}')
+        print(f'Open {out/"view.command"} (replay), or double-click any <part>.html (tables/charts/CAD).')
         return
     if args.command=='watch':
         from .watch import find, watch
