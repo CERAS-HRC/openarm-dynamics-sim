@@ -22,6 +22,18 @@ def test_instructions_html_is_linkage_aware():
     assert 'swivel-bearing' in html and 'crank/motor' in html
 
 
+def test_classic_three_transform_exposes_global():
+    """The offline report rewrites the vendored ES modules into classic window.THREE scripts
+    (file:// blocks ES-module import). Guards against a silent break on a three.js bump."""
+    vendor = fea_report.ASSETS/'vendor'
+    three = fea_report._three_global((vendor/'three.module.js').read_text())
+    assert 'export{' not in three and 'window.THREE={' in three
+    assert 'Scene:' in three and 'OrbitControls' not in three  # OrbitControls is attached separately
+    orbit = fea_report._orbit_global((vendor/'OrbitControls.js').read_text())
+    assert "from './three.module.js'" not in orbit and 'export { OrbitControls }' not in orbit
+    assert '= window.THREE;' in orbit and 'window.THREE.OrbitControls = OrbitControls' in orbit
+
+
 def test_generate_without_model_raises(tmp_path):
     queue = tmp_path/'queue-empty'
     queue.mkdir()

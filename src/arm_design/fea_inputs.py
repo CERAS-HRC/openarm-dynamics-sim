@@ -247,8 +247,28 @@ def extreme_rows(queue, part):
                                  value=round(float(value), 3), absvalue=round(abs(float(value)), 3), test=test,
                                  play='▶ replay' if replayable else 'static',
                                  path=str(run) if replayable else '', trial=int(phase.group(2)) if replayable else -1,
-                                 interface=iface if iface is not None else -1, metric=metric))
+                                 interface=iface if iface is not None else -1, metric=metric,
+                                 case_sample=str(case['sample']) if case else ''))
     return rows
+
+
+def case_row_index(queue, part):
+    """{case sample: index in extreme_rows of that case's biggest-magnitude extreme} for 'go to table'."""
+    rows = extreme_rows(queue, part)
+    pos = {(r['connection'], r['metric'], r['extreme']): i for i, r in enumerate(rows)}
+    out = {}
+    for c in cases(queue, part):
+        best = (-1.0, None)
+        for reason in c['selected_for'].split(';'):
+            m = _REASON.search(reason)
+            if not m:
+                continue
+            key = (m.group(3).strip(), m.group(2), 'minimum' if m.group(1) == 'min' else 'maximum')
+            if key in pos and rows[pos[key]]['absvalue'] > best[0]:
+                best = (rows[pos[key]]['absvalue'], pos[key])
+        if best[1] is not None:
+            out[str(c['sample'])] = best[1]
+    return out
 
 
 def part_csv_text(queue, part):

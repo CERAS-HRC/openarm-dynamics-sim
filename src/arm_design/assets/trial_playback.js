@@ -24,9 +24,17 @@
         if (!data) return '';
         host.append(element('p', 'Loading recorded robot…', 'note'));
         try {
-            libraries ||= Promise.all([import(new URL('vendor/three.module.js', assetBase)),
-                                       import(new URL('vendor/OrbitControls.js', assetBase))]);
-            const [THREE, {OrbitControls}] = await libraries;
+            // Offline static exports ship a classic global build (window.THREE) so replay works from
+            // file:// with no server; the dashboard sets no global and falls back to ES-module import over http.
+            let THREE, OrbitControls;
+            if (window.THREE && window.THREE.OrbitControls) {
+                THREE = window.THREE; OrbitControls = window.THREE.OrbitControls;
+            } else {
+                libraries ||= Promise.all([import(new URL('vendor/three.module.js', assetBase)),
+                                           import(new URL('vendor/OrbitControls.js', assetBase))]);
+                const [module, controls] = await libraries;
+                THREE = module; OrbitControls = controls.OrbitControls;
+            }
             if (!models.has(data.path)) {
                 const url = new URL('../replay-model', assetBase);
                 url.searchParams.set('run', data.path);
@@ -223,7 +231,8 @@
                 renderer.dispose(); renderer.forceContextLoss();
             };
             show(0); fit();
-            panel.scrollIntoView({block: 'start', behavior: 'instant'});
+            // Only jump the page into view for a real replay, not the always-on default rest pose.
+            if (data.source_samples) panel.scrollIntoView({block: 'start', behavior: 'instant'});
             start();
             return 'ready';
         } catch (error) {

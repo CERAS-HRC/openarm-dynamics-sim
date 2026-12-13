@@ -21,7 +21,7 @@ from .config import ROOT
 from .fea import METRICS
 from .fea_view import mesh_figure
 from .load_histograms import trial_extreme, histogram_counts, percentile_text, preview_svg, split_histogram, tail_percentile
-from .trial_playback import playback, model_geometry, display_pose
+from .trial_playback import playback, model_geometry, display_pose, rest_payload
 from .trial_recording import trace_path, recording_status, start_recording
 from .dashboard_jobs import prepare, save_request, job_state, request_stop
 from .payload import default_payload_offset
@@ -556,25 +556,48 @@ def fea_instruction_view(queue, part):
         html.P(note, className='note')], className='link-summary fea-instructions')
 
 
+def fea_case_table(c):
+    """FIX/APPLY load rows of one balanced case (forces N, moments Nm, points m, part-local frame)."""
+    head = [html.Th(h) for h in ('Role', 'From', 'Point (x,y,z)', 'Force (Fx,Fy,Fz)', 'Moment (Mx,My,Mz)')]
+    body = []
+    for r in c['rows']:
+        point = ', '.join(f"{float(r[f'point_{a}_m']):.4g}" for a in 'xyz')
+        force = ', '.join(f"{float(r[m]):+.4g}" for m in METRICS[:3])
+        moment = ', '.join(f"{float(r[m]):+.4g}" for m in METRICS[3:6])
+        body.append(html.Tr([html.Td('FIX' if r['role'].startswith('fixed') else 'APPLY'), html.Td(r['from']),
+                             html.Td(point), html.Td(force), html.Td(moment)]))
+    return html.Table([html.Thead(html.Tr(head)), html.Tbody(body)], className='queue-table')
+
+
 def fea_cases_view(queue, part):
     cases = fea_inputs.cases(queue, part)
     if not cases:
         return html.P('No governing load cases recorded for this part.', className='note')
+    targets = fea_inputs.case_row_index(queue, part)
     sections = [html.P(f'{len(cases)} balanced cases · forces N, moments Nm, points m, in the part-local frame.', className='note')]
     for c in cases:
-        head = [html.Th(h) for h in ('Role', 'From', 'Point (x,y,z)', 'Force (Fx,Fy,Fz)', 'Moment (Mx,My,Mz)')]
-        body = []
-        for r in c['rows']:
-            point = ', '.join(f"{float(r[f'point_{a}_m']):.4g}" for a in 'xyz')
-            force = ', '.join(f"{float(r[m]):+.4g}" for m in METRICS[:3])
-            moment = ', '.join(f"{float(r[m]):+.4g}" for m in METRICS[3:6])
-            body.append(html.Tr([html.Td('FIX' if r['role'].startswith('fixed') else 'APPLY'), html.Td(r['from']),
-                                 html.Td(point), html.Td(force), html.Td(moment)]))
+        row = targets.get(str(c['sample']))
+        goto = ([html.A('↑ show in table', href='#fea-extremes-top', id={'type': 'fea-goto', 'index': row}, className='fea-goto')]
+                if row is not None else [])
         sections.append(html.Details([
             html.Summary(f"Case {c['sample']} · {c['selected_for']}"),
-            html.P(f"{c['phase']} · balance residual {c['residual_n']:.1e} N / {c['residual_nm']:.1e} Nm", className='note'),
-            html.Table([html.Thead(html.Tr(head)), html.Tbody(body)], className='queue-table')], className='fea-case'))
+            html.P([f"{c['phase']} · balance residual {c['residual_n']:.1e} N / {c['residual_nm']:.1e} Nm  ", *goto], className='note'),
+            fea_case_table(c)], className='fea-case'))
     return html.Div(sections)
+
+
+def fea_case_detail(queue, part, row):
+    """The exact balanced load to apply for one selected extreme-table row."""
+    sample = (row or {}).get('case_sample')
+    case = next((c for c in fea_inputs.cases(queue, part) if c['sample'] == str(sample)), None) if sample else None
+    if case is None:
+        return html.P('Select a row above to see the exact balanced load to apply.', className='note')
+    return html.Div([
+        html.H4(f"Load to apply · {row['connection']} · {row['component']} {row['extreme']} {row['value']:+.5g}"),
+        html.P(f"From {case['phase']}. Apply ALL rows together (one instant); the case balances to "
+               f"{case['residual_n']:.1e} N / {case['residual_nm']:.1e} Nm. Loads act ON {part} in its local XYZ frame.",
+               className='note'),
+        fea_case_table(case)], className='link-summary fea-extreme-case')
 
 
 def create_app(root):
@@ -703,15 +726,10 @@ def create_app(root):
                        "part's local XYZ frame. Left of zero is negative, right is positive. Independent extrema are not one case.", className='note'),
                 html.Div([dcc.Graph(id='fea-signed-force', figure=blank('Signed forces'), style={'height':'260px'}, config={'responsive':True}),
                           dcc.Graph(id='fea-signed-moment', figure=blank('Signed moments'), style={'height':'260px'}, config={'responsive':True})], className='grid'),
-                html.H3('Balanced load cases to solve'),
-                html.P('Apply every row of one case together (same instant); each balances to ≈0. Solve one case at a time.', className='note'),
-                html.Div([html.A(html.Button('Download this part · CSV'), id='fea-download-part', download='', href='', target='_blank'),
-                          html.A(html.Button('Download all parts · CSV'), id='fea-download-all', download='', href='', target='_blank')], className='runner-actions'),
-                html.Div(id='fea-cases', className='link-summary'),
-                html.H3('Extremes & replay'),
+                html.H3('Extremes & replay', id='fea-extremes-top'),
                 html.P('Every connection’s signed min/max across all tests, biggest magnitude first. Click a column to '
-                       're-sort (e.g. Value twice for the most negative), select a row, and play the trial that produced '
-                       'it — it jumps to the peak frame. Static bounds extremes have no trajectory.', className='note'),
+                       're-sort (e.g. Value twice for the most negative). Select a row to see its exact balanced load '
+                       'below the table and play the trial that produced it. Static bounds extremes have no trajectory.', className='note'),
                 dash_table.DataTable(id='fea-extremes',
                     columns=[{'name':'Connection','id':'connection'},{'name':'Component','id':'component'},
                              {'name':'Min/Max','id':'extreme'},{'name':'Value','id':'value','type':'numeric'},
@@ -723,9 +741,16 @@ def create_app(root):
                     style_cell={'backgroundColor':'#101b29','color':'#cbd8e5','border':'1px solid #26394a','textAlign':'left','maxWidth':'320px','whiteSpace':'normal'},
                     style_data_conditional=[{'if':{'filter_query':'{play} = static','column_id':'play'},'color':'#8aa0b4'}]),
                 html.Button('Play selected trial', id='fea-replay-load', className='primary', disabled=True),
+                html.Div('Select a row above to see the exact balanced load to apply.', id='fea-extreme-case', className='link-summary'),
                 dcc.Store(id='fea-replay-data'),
                 dcc.Loading(html.Div(id='fea-replay-message', className='note'), type='dot'),
                 html.Div(id='fea-trial-player'), html.Div(id='fea-replay-ready', style={'display':'none'}),
+                html.H3('All balanced load cases to solve'),
+                html.P('Apply every row of one case together (same instant); each balances to ≈0. Use “↑ show in table” '
+                       'to jump to the case’s governing extreme. Downloads:', className='note'),
+                html.Div([html.A(html.Button('Download this part · CSV'), id='fea-download-part', download='', href='', target='_blank'),
+                          html.A(html.Button('Download all parts · CSV'), id='fea-download-all', download='', href='', target='_blank')], className='runner-actions'),
+                html.Div(id='fea-cases', className='link-summary'),
             ]),
         ],id='fea-inputs-panel',className='workspace'),
         dcc.Store(id='fea-version'),
@@ -828,10 +853,29 @@ def create_app(root):
                 part_href, f'{part}-fea-cases.csv', all_href, f'{Path(queue).name}-all-parts-fea-cases.csv',
                 extremes, [], version)
 
-    @app.callback(Output('fea-replay-load','disabled'),
-                  Input('fea-extremes','derived_virtual_selected_rows'), State('fea-extremes','derived_virtual_data'))
-    def fea_replay_enable(selected, rows):
-        return not (selected and rows and selected[0] < len(rows) and rows[selected[0]].get('path'))
+    @app.callback(Output('fea-replay-load','disabled'), Output('fea-extreme-case','children'),
+                  Input('fea-extremes','derived_virtual_selected_rows'), State('fea-extremes','derived_virtual_data'),
+                  State('fea-queue-select','value'), State('fea-part','value'))
+    def fea_select_extreme(selected, rows, queue, part):
+        if not (selected and rows and selected[0] < len(rows)):
+            return True, 'Select a row above to see the exact balanced load to apply.'
+        row = rows[selected[0]]
+        return not row.get('path'), fea_case_detail(queue, part, row)
+
+    @app.callback(Output('fea-extremes','selected_rows',allow_duplicate=True),
+                  Output('fea-extremes','sort_by'),Output('fea-extremes','page_current'),
+                  Input({'type':'fea-goto','index':ALL},'n_clicks'),
+                  State('fea-extremes','data'),State('fea-extremes','page_size'),prevent_initial_call=True)
+    def fea_goto(clicks, data, page_size):
+        # A case's "show in table" selects its governing extreme row and pages to it under the default sort.
+        if not ctx.triggered_id or not any(clicks or []):
+            raise PreventUpdate
+        idx = ctx.triggered_id['index']
+        if idx is None or not data or idx >= len(data):
+            raise PreventUpdate
+        order = sorted(range(len(data)), key=lambda i: -abs(data[i]['value']))
+        page = order.index(idx)//(page_size or 12)
+        return [idx], [{'column_id': 'absvalue', 'direction': 'desc'}], page
 
     @app.callback(Output('fea-replay-data','data'), Output('fea-replay-message','children'),
                   Input('fea-replay-load','n_clicks'),
@@ -852,6 +896,21 @@ def create_app(root):
     app.clientside_callback(
         "function(data){ return data ? window.armTrialReplay.load(data, 'fea-trial-player') : ''; }",
         Output('fea-replay-ready','children'), Input('fea-replay-data','data'))
+
+    @app.callback(Output('fea-replay-data','data',allow_duplicate=True),
+                  Input('fea-part','value'),State('fea-queue-select','value'),
+                  prevent_initial_call='initial_duplicate')
+    def fea_rest_pose(part, queue):
+        # Show the robot at its default pose so the 3D viewer is always present (not only on replay).
+        if not queue or not part:
+            raise PreventUpdate
+        model = fea_inputs.model_source(queue)
+        if model is None:
+            raise PreventUpdate
+        try:
+            return rest_payload(str(safe(model)), part)
+        except (ValueError, OSError):
+            raise PreventUpdate
 
     @app.callback(Output('runner-run','data'),Output('runner-status','children'),
                   Output('runner-progress','value'),Output('runner-progress','max'),
@@ -1303,4 +1362,6 @@ def create_app(root):
 
 
 def serve(root, port=8050):
-    create_app(root).run(host='127.0.0.1', port=port, debug=False)
+    # threaded: one worker process (shared caches/job state) but concurrent requests, so a slow
+    # transfer (e.g. a replay model) or the initial callback burst never blocks the whole dashboard.
+    create_app(root).run(host='127.0.0.1', port=port, debug=False, threaded=True)

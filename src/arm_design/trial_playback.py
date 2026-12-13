@@ -94,6 +94,32 @@ def metric_value(load, metric):
     return float(load[j] if j < 6 else np.linalg.norm(load[:3] if j == 6 else load[3:]))
 
 
+def rest_payload(path, part):
+    """A single default-pose frame so the 3D viewer shows the robot at rest before any replay."""
+    path = Path(path)
+    model_path = path/'model.mjb'
+    if not model_path.exists():
+        raise ValueError('No saved model to display.')
+    meta = json.loads((path/'metadata.json').read_text())
+    mates = [(i, r) for i, r in enumerate(meta['interfaces'])
+             if r.get('kind', 'mate') == 'mate' and (r.get('part') or r['label'].split(' <- ')[0]) == part]
+    model = mujoco.MjModel.from_binary_path(str(model_path))
+    data, geoms = mujoco.MjData(model), visual_geoms(model)
+    if not geoms:
+        raise ValueError('The saved model has no visible robot geometry.')
+    data.qpos[:] = model.qpos0
+    mujoco.mj_kinematics(model, data)
+    for link in saved_linkages(path, model):
+        link.place(model, data)
+    pose = np.concatenate((data.geom_xpos[geoms], data.geom_xmat[geoms]), axis=1).tolist()
+    members = next((p.get('visual_bodies', p['bodies']) for p in meta.get('parts', []) if p['name'] == part), [part])
+    return dict(path=str(path), trial=-1, part=part, members=members, time=[0.0], poses=[pose],
+                loads=[[[0.0]*6 for _ in mates]], mates=[r['label'] for _, r in mates], metric='Fx_N',
+                selected_mate=0, peak_index=0, peak_exact=True, regenerated=False,
+                peak_label='Default pose · select a row and press ▶ replay to animate',
+                full_history=False, accepted=True, reason='', source_samples=0)
+
+
 def playback(path, trial_id, part, interface, metric, extreme):
     """Bound the animation payload; include the exact selected peak when retained.
 

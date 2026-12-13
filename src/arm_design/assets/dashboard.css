@@ -126,3 +126,5 @@
 .fea-overview .fea-instructions td{text-align:left;white-space:normal}.fea-instructions .fea-do-fix{color:#ffcf70;font-weight:700}.fea-instructions .fea-do-apply{color:#25c9a3;font-weight:700}
 #fea-trial-player{margin-top:10px}#fea-replay-pick{min-width:340px;flex:1}
 .replay-trace{margin-top:10px;width:100%;min-height:210px}
+
+.fea-goto{display:inline-block;margin-left:8px;padding:2px 8px;border:1px solid #35516b;border-radius:5px;color:#25c9a3;text-decoration:none;font-size:11px}.fea-goto:hover{background:#163d3c}

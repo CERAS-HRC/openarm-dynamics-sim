@@ -95,7 +95,7 @@ def main():
         except (ValueError, OSError) as exc:
             p.error(str(exc))
         print(f'Static report: {out}')
-        print(f'Open {out/"view.command"} (replay), or double-click any <part>.html (tables/charts/CAD).')
+        print(f'Double-click {out/"index.html"} — works fully offline (no server), replay included, Mac or Windows.')
         return
     if args.command=='watch':
         from .watch import find, watch
